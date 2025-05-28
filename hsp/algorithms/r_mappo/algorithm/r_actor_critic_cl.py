@@ -1,22 +1,14 @@
-# 假設在 r_actor_critic_cl.py 或類似檔案中
-import math
 import numpy as np
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from hsp.algorithms.utils.util import init, check
-from hsp.algorithms.utils.cnn import CNNBase
-from hsp.algorithms.utils.mlp import MLPBase, MLPLayer
-from hsp.algorithms.utils.mix import MIXBase
-from hsp.algorithms.utils.rnn import RNNLayer
+from hsp.algorithms.utils.util import check, init as weights_init
 from hsp.algorithms.utils.act import ACTLayer
 from hsp.algorithms.utils.popart import PopArt
-from hsp.utils.util import get_shape_from_obs_space
 
 from hsp.algorithms.r_mappo.algorithm.r_actor_critic import R_Actor, R_Critic
-from hsp.algorithms.utils.util import check #
 
 class R_Actor_CL(R_Actor):
     def __init__(self, args, obs_space, action_space, partner_representation_dim, device=torch.device("cpu")):
@@ -63,7 +55,6 @@ class R_Actor_CL(R_Actor):
         
         # 覆寫或重新初始化 self.act
         # ACTLayer 的定義在 hsp/algorithms/utils/act.py
-        from hsp.algorithms.utils.act import ACTLayer #
         self.act = ACTLayer(action_space, new_act_input_dim, self._use_orthogonal, self._gain) #
 
         # 如果父類有 self.v_out (use_policy_vhead) 或 self.pred_shaped_info，
@@ -72,7 +63,6 @@ class R_Actor_CL(R_Actor):
             # 假設它們也使用融合了夥伴表徵的特徵
             new_v_out_input_dim = new_act_input_dim # 或者根據設計，它們可能只使用原始 actor features
             if self._use_popart: #
-                from hsp.algorithms.utils.popart import PopArt #
                 self.v_out = self._init_layer(PopArt(new_v_out_input_dim, 1, device=device)) #
             else:
                 self.v_out = self._init_layer(nn.Linear(new_v_out_input_dim, 1)) #
@@ -95,8 +85,6 @@ class R_Actor_CL(R_Actor):
         init_method = [nn.init.xavier_uniform_, nn.init.orthogonal_][self._use_orthogonal]
         gain = self._gain
         
-        # 從 hsp.algorithms.utils.util 導入 init
-        from hsp.algorithms.utils.util import init as weights_init #
         return weights_init(layer, init_method, lambda x: nn.init.constant_(x, 0), gain=gain)
 
 
@@ -244,6 +232,140 @@ class R_Actor_CL(R_Actor):
         # 或者如果 R_MAPPOPolicy_CL 的 evaluate_transitions 期望它，則需要加入
         return action_log_probs, dist_entropy, values, rnn_states_output # 返回更新後的 rnn_states_output
 
+    def get_policy_values(self, obs, rnn_states, masks, partner_representation):
+        # 檢查並轉換輸入
+        if self._mixed_obs: #
+            for key in obs.keys():
+                obs[key] = check(obs[key]).to(**self.tpdv)
+        else:
+            obs = check(obs).to(**self.tpdv)
+        rnn_states = check(rnn_states).to(**self.tpdv) #
+        masks = check(masks).to(**self.tpdv) #
+        partner_representation = check(partner_representation).to(**self.tpdv)
+
+        # 獲取基礎 Actor 特徵
+        actor_features = self.base(obs) #
+
+        if self._use_naive_recurrent_policy or self._use_recurrent_policy: #
+            actor_features, _ = self.rnn(actor_features, rnn_states, masks) # rnn_states 在這裡不作為主要輸出返回
+
+        if self._use_influence_policy: #
+            mlp_obs = self.mlp(obs['vec'] if self._mixed_obs and 'vec' in obs else obs)
+            actor_features = torch.cat([actor_features, mlp_obs], dim=1) #
+        
+        # --- 新增：融合夥伴表徵 ---
+        combined_features = torch.cat([actor_features, partner_representation], dim=1)
+        
+        # 假設 self.v_out (如果 _use_policy_vhead 為 True) 的輸入維度已在 __init__ 中調整
+        values = self.v_out(combined_features) #
+
+        return values
+
+    def get_probs(self, obs, rnn_states, masks, partner_representation, available_actions=None):
+        # 檢查並轉換輸入
+        if self._mixed_obs: #
+            for key in obs.keys():
+                obs[key] = check(obs[key]).to(**self.tpdv)
+        else:
+            obs = check(obs).to(**self.tpdv)
+        rnn_states_input = check(rnn_states).to(**self.tpdv) # 重命名以區分
+        masks = check(masks).to(**self.tpdv) #
+        partner_representation = check(partner_representation).to(**self.tpdv)
+        if available_actions is not None:
+            available_actions = check(available_actions).to(**self.tpdv) #
+
+        # 獲取基礎 Actor 特徵
+        actor_features = self.base(obs) #
+        rnn_states_output = rnn_states_input # 初始化輸出RNN狀態
+
+        if self._use_naive_recurrent_policy or self._use_recurrent_policy: #
+            actor_features, rnn_states_output = self.rnn(actor_features, rnn_states_input, masks) #
+
+        if self._use_influence_policy: #
+            mlp_obs = self.mlp(obs['vec'] if self._mixed_obs and 'vec' in obs else obs)
+            actor_features = torch.cat([actor_features, mlp_obs], dim=1) #
+        
+        # --- 新增：融合夥伴表徵 ---
+        combined_features = torch.cat([actor_features, partner_representation], dim=1)
+        
+        # self.act 的輸入維度已在 __init__ 中調整
+        action_probs = self.act.get_probs(combined_features, available_actions) #
+
+        return action_probs, rnn_states_output # 返回計算得到的動作概率和更新後的RNN狀態
+
+    def get_action_probs(self, obs, rnn_states, action, masks, partner_representation, available_actions=None, active_masks=None):
+        # 此方法在父類 R_Actor 中與 evaluate_transitions 非常相似，只是返回不同
+        # 這裡我們假設它的目標是獲取給定動作的概率，同時也返回更新的RNN狀態和可能的價值（如果use_policy_vhead）
+        # 實際上，父類的 get_action_probs 返回 action_log_probs.exp() 和 rnn_states，不返回價值。
+        # 我們將遵循父類的返回簽名，但確保融合 partner_representation
+
+        # 檢查並轉換輸入
+        if self._mixed_obs: #
+            for key in obs.keys():
+                obs[key] = check(obs[key]).to(**self.tpdv)
+        else:
+            obs = check(obs).to(**self.tpdv)
+        rnn_states_input = check(rnn_states).to(**self.tpdv)
+        action = check(action).to(**self.tpdv) #
+        masks = check(masks).to(**self.tpdv) #
+        partner_representation = check(partner_representation).to(**self.tpdv)
+
+        if available_actions is not None:
+            available_actions = check(available_actions).to(**self.tpdv) #
+        
+        if active_masks is not None:
+            active_masks = check(active_masks).to(**self.tpdv) #
+        
+        # 獲取基礎 Actor 特徵
+        actor_features = self.base(obs) #
+        rnn_states_output = rnn_states_input
+
+        if self._use_naive_recurrent_policy or self._use_recurrent_policy: #
+            actor_features, rnn_states_output = self.rnn(actor_features, rnn_states_input, masks) #
+
+        if self._use_influence_policy: #
+            mlp_obs = self.mlp(obs['vec'] if self._mixed_obs and 'vec' in obs else obs)
+            actor_features = torch.cat([actor_features, mlp_obs], dim=1) #
+
+        # --- 新增：融合夥伴表徵 ---
+        combined_features = torch.cat([actor_features, partner_representation], dim=1)
+
+        # self.act.evaluate_actions 返回 action_log_probs, dist_entropy
+        action_log_probs, dist_entropy = self.act.evaluate_actions(combined_features, action, available_actions, active_masks = active_masks if self._use_policy_active_masks else None) #
+       
+        # 父類 R_Actor.get_action_probs 的實現是:
+        # action_log_probs, dist_entropy, values, rnn_states_actor = self.actor.get_action_probs(...)
+        # return action_log_probs.exp(), rnn_states_actor
+        # 注意父類的 R_MAPPOPolicy.get_action_probs 調用的是 self.actor.get_action_probs，
+        # 而 R_Actor.get_action_probs 的簽名和返回值與此處略有不同。
+        # 我們這裡的目標是修改 R_Actor_CL.get_action_probs 以便 R_MAPPOPolicy_CL 可以正確調用它。
+        # 參照 R_MAPPOPolicy.get_action_probs:
+        # action_log_probs, _, _, rnn_states_actor = self.actor.get_action_probs(...)
+        # return action_log_probs.exp(), rnn_states_actor
+        # 所以 R_Actor.get_action_probs 應該返回4個值。
+        # 我們的 R_Actor_CL.get_action_probs 應該也返回4個值以匹配 R_MAPPOPolicy_CL 的期望。
+
+        # 如果我們想讓 R_Actor_CL.get_action_probs 的行為與父類 R_Actor.get_action_probs 一致，
+        # 它應該也返回 values（如果 use_policy_vhead）和 dist_entropy。
+        # R_Actor.get_action_probs 的簽名是 (self, obs, rnn_states_actor, action, masks, available_actions=None, active_masks=None)
+        # 它內部調用 self.act.evaluate_actions
+        # 所以，這裡的實現與 evaluate_actions 非常相似，只是返回的不是 pred_shaped_info
+        
+        # 為了與 R_MAPPOPolicy.get_action_probs 中對 actor.get_action_probs 的調用簽名和預期返回值一致，
+        # 這個方法應該返回 action_log_probs, dist_entropy (儘管 dist_entropy 在 R_MAPPOPolicy 中被忽略),
+        # policy_values (如果_use_policy_vhead), 和 rnn_states_output.
+        
+        # 獲取 policy_values (如果啟用了 vhead)
+        policy_values = self.v_out(combined_features) if self._use_policy_vhead else None #
+
+        return action_log_probs, dist_entropy, policy_values, rnn_states_output # 返回 action_log_probs, dist_entropy, values, rnn_states
+                                                                   # 這裡的 dist_entropy 應該是 action_log_probs, dist_entropy = self.act.evaluate_actions(...) 中的 dist_entropy
+                                                                   # 為了保持一致性，我們可以這樣寫：
+                                                                   # action_log_probs, dist_entropy = self.act.evaluate_actions(...)
+                                                                   # return action_log_probs, dist_entropy, policy_values, rnn_states_output
+                                                                   # 然後 R_MAPPOPolicy_CL.get_action_probs 會是:
+                                                                   # log_probs, _, _, rnn_s = self.actor.get_action_probs(...) ; return log_probs.exp(), rnn_s
+
 class R_Critic_CL(R_Critic):
     def __init__(self, args, share_obs_space, partner_representation_dim, device=torch.device("cpu")):
         super(R_Critic_CL, self).__init__(args, share_obs_space, device)
@@ -266,12 +388,10 @@ class R_Critic_CL(R_Critic):
         # 重新定義 self.v_out 層
         # 父類的 init_ 方法是局部的，我們需要重新實現或複製初始化邏輯
         init_method = [nn.init.xavier_uniform_, nn.init.orthogonal_][self._use_orthogonal] #
-        from hsp.algorithms.utils.util import init as weights_init #
         def init_critic_linear(m):
             return weights_init(m, init_method, lambda x: nn.init.constant_(x, 0))
 
-        if self._use_popart: #
-            from hsp.algorithms.utils.popart import PopArt #
+        if self._use_popart: 
             self.v_out = init_critic_linear(PopArt(new_v_out_input_dim, self._num_v_out, device=device)) #
         else:
             self.v_out = init_critic_linear(nn.Linear(new_v_out_input_dim, self._num_v_out)) #
