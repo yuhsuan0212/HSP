@@ -24,8 +24,8 @@ def make_trainer_policy_cls(algorithm_name, use_single_network=False):
             from hsp.algorithms.r_mappo_single.r_mappo_single import R_MAPPO as TrainAlgo
             from hsp.algorithms.r_mappo_single.algorithm.rMAPPOPolicy import R_MAPPOPolicy as Policy
         else:
-            from hsp.algorithms.r_mappo.r_mappo import R_MAPPO as TrainAlgo
-            from hsp.algorithms.r_mappo.algorithm.rMAPPOPolicy import R_MAPPOPolicy as Policy
+            from hsp.algorithms.r_mappo.r_mappo_cl import R_MAPPO as TrainAlgo
+            from hsp.algorithms.r_mappo.algorithm.rMAPPOPolicy_cl import R_MAPPOPolicy as Policy
     elif "mappg" in algorithm_name:
         if use_single_network:
             from hsp.algorithms.r_mappg_single.r_mappg_single import R_MAPPG as TrainAlgo

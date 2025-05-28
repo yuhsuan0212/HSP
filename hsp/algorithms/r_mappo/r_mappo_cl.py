@@ -1,7 +1,8 @@
 import numpy as np
+import time
+import math
+
 from collections import defaultdict
-
-
 
 import torch
 import torch.nn as nn
@@ -11,382 +12,408 @@ import torch.optim as optim
 from hsp.utils.util import get_gard_norm, huber_loss, mse_loss
 from hsp.utils.valuenorm import ValueNorm
 from hsp.algorithms.utils.util import check
-from hsp.algorithms.r_mappo.r_mappo import R_MAPPO
 from .algorithm.rMAPPOPolicy import R_MAPPOPolicy
-from .algorithm.rMAPPOPolicy_cl import R_MAPPOPolicy_CL
 
-class R_MAPPO_CL(R_MAPPO):
-    def __init__(self, args, policy, device=torch.device("cpu")):
-        # policy 參數應該是 R_MAPPOPolicy_CL 的實例
-        super(R_MAPPO_CL, self).__init__(args, policy, device)
+class R_MAPPO():
+    def __init__(self,
+                 args,
+                 policy: R_MAPPOPolicy,
+                 device=torch.device("cpu")):
 
-        # 從 args 中獲取 CL 相關的超參數
-        self.cl_loss_coef = args.cl_loss_coef # 需要在 config.py 中定義
-        self.cl_temperature = args.cl_temperature # 需要在 config.py 中定義
+        self.device = device
+        self.tpdv = dict(dtype=torch.float32, device=device)
+        self.policy = policy
+
+        self.clip_param = args.clip_param
+        self.ppo_epoch = args.ppo_epoch
+        self.num_mini_batch = args.num_mini_batch
+        self.data_chunk_length = args.data_chunk_length
+        self.policy_value_loss_coef = args.policy_value_loss_coef
+        self.value_loss_coef = args.value_loss_coef
+        self.entropy_coef = args.entropy_coef
+        self.shaped_info_coef = getattr(args, "shaped_info_coef", 0.5)
+        self.max_grad_norm = args.max_grad_norm
+        # ====================  修改開始  ====================
+        self._use_contrastive_loss = getattr(args, "use_contrastive_loss", False)
+        if self._use_contrastive_loss:
+            self.contrastive_loss_coef = getattr(args, "contrastive_loss_coef", 0.1)
+            self.contrastive_temperature = getattr(args, "contrastive_temperature", 0.1)
+            # 根據您的選擇，如果採用 Memory Bank 方案，可以在這裡初始化 Memory Bank 相關變數
+            # 例如:
+            # self.memory_bank_size = getattr(args, "memory_bank_size", 4096)
+            # embedding_dim = getattr(args, "projection_head_hidden_dim", 128) # 假設 projection_head_hidden_dim 就是嵌入維度
+            # self.policy.actor.register_buffer("contrastive_memory_bank", torch.randn(self.memory_bank_size, embedding_dim))
+            # self.policy.actor.register_buffer("contrastive_id_bank", torch.zeros(self.memory_bank_size, 1, dtype=torch.long))
+            # self.policy.actor.register_buffer("memory_ptr", torch.zeros(1, dtype=torch.long))
+        # ====================  修改結束  ====================
+        self.huber_delta = args.huber_delta
+        self.share_policy = args.share_policy
+
+        self._use_recurrent_policy = args.use_recurrent_policy
+        self._use_naive_recurrent = args.use_naive_recurrent_policy
+        self._use_max_grad_norm = args.use_max_grad_norm
+        self._use_clipped_value_loss = args.use_clipped_value_loss
+        self._use_huber_loss = args.use_huber_loss
+        self._use_popart = args.use_popart
+        self._use_valuenorm = args.use_valuenorm
+        self._use_value_active_masks = args.use_value_active_masks
+        self._use_policy_active_masks = args.use_policy_active_masks
+        self._use_policy_vhead = args.use_policy_vhead
+        self._predict_other_shaped_info = (args.env_name == "Overcooked" and getattr(args, "predict_other_shaped_info", False))
+        self._policy_group_normalization = (args.env_name == "Overcooked" and getattr(args, "policy_group_normalization", False))
+        self._use_task_v_out = getattr(args, "use_task_v_out", False)
         
-        # 注意：父類 R_MAPPO 的 __init__ 已經初始化了 self.policy，
-        # 並且這個 self.policy 就是傳入的 R_MAPPOPolicy_CL 實例。
-        # self.policy.cl_optimizer 應該在 R_MAPPOPolicy_CL 中定義好了。
+        assert (self._use_popart and self._use_valuenorm) == False, ("self._use_popart and self._use_valuenorm can not be set True simultaneously")
+        
+        if self._use_popart:
+            self.value_normalizer = self.policy.critic.v_out
+            if self._use_policy_vhead:
+                self.policy_value_normalizer = self.policy.actor.v_out
+        elif self._use_valuenorm:
+            self.value_normalizer = ValueNorm(1, device = self.device)
+            if self._use_policy_vhead:
+                self.policy_value_normalizer = ValueNorm(1, device = self.device)
+        else:
+            self.value_normalizer = None
+            if self._use_policy_vhead:
+                self.policy_value_normalizer = None
+
+    def cal_value_loss(self, value_normalizer, values, value_preds_batch, return_batch, active_masks_batch):
+        value_pred_clipped = value_preds_batch + (values - value_preds_batch).clamp(-self.clip_param, self.clip_param)
+        
+        if self._use_popart or self._use_valuenorm:
+            value_normalizer.update(return_batch)
+            error_clipped = value_normalizer.normalize(return_batch) - value_pred_clipped
+            error_original = value_normalizer.normalize(return_batch) - values
+        else:
+            error_clipped = return_batch - value_pred_clipped
+            error_original = return_batch - values
+
+        if self._use_huber_loss:
+            value_loss_clipped = huber_loss(error_clipped, self.huber_delta)
+            value_loss_original = huber_loss(error_original, self.huber_delta)
+        else:
+            value_loss_clipped = mse_loss(error_clipped)
+            value_loss_original = mse_loss(error_original)
+
+        if self._use_clipped_value_loss:
+            value_loss = torch.max(value_loss_original, value_loss_clipped)
+        else:
+            value_loss = value_loss_original
+
+        if self._use_value_active_masks:
+            value_loss = (value_loss * active_masks_batch).sum() / active_masks_batch.sum()
+        else:
+            value_loss = value_loss.mean()
+
+        return value_loss
+
+    # ====================  修改開始：新增對比損失計算函式  ====================
+    def cal_contrastive_loss(self, projections, partner_ids, active_masks_batch):
+        """
+        計算 NT-Xent 對比損失 (In-Batch 版本)
+        projections: (N, embedding_dim) - 來自 actor 的 L2-normalized 嵌入向量
+        partner_ids: (N, 1) - 夥伴策略的 ID
+        active_masks_batch: (N, 1) - 用於過濾掉 padding 的數據
+        """
+        # 確保只使用有效的 (非 padding) 樣本
+        # projections 和 partner_ids 已經是 mini-batch 的一部分，長度為 N
+        # active_masks_batch 用來標識哪些是真實樣本，哪些是 padding（在 recurrent 訓練中可能出現）
+        # 我們只對 active_masks_batch 為 True (或 1) 的樣本計算損失
+
+        # 先將 active_masks_batch 展平為 1D 張量，並找到有效的索引
+        valid_indices = active_masks_batch.squeeze().bool()
+        if not valid_indices.any(): # 如果沒有任何有效樣本
+            return torch.tensor(0.0, device=self.device)
+
+        # 篩選出有效的 projections 和 partner_ids
+        valid_projections = projections[valid_indices]
+        valid_partner_ids = partner_ids[valid_indices]
+
+        if valid_projections.shape[0] < 2: # 如果有效樣本數小於2，無法形成任何對比
+            return torch.tensor(0.0, device=self.device)
+
+        # 計算餘弦相似度矩陣 (只在有效樣本之間)
+        # valid_projections 已經是 L2-normalized
+        similarity_matrix = torch.matmul(valid_projections, valid_projections.T)
+        
+        # 創建標籤，指示哪些是正樣本對
+        labels = (valid_partner_ids.T == valid_partner_ids).float()
+        
+        # 自己與自己的相似度不是正樣本對，也不是負樣本對，需要從計算中排除
+        # labels 中自己對自己的位置已經是 1，但我們不把它當作「正樣本對」來拉近
+        # 在 NT-Xent 中，分母是所有其他樣本，分子是正樣本
+        mask_self = torch.eye(labels.shape[0], dtype=torch.bool, device=self.device)
+        
+        # 分子 (Positive Pairs): 來自同一個夥伴的樣本 (不包括自己)
+        # 我們希望 labels 中只有 (anchor, positive) 的位置是 1
+        labels_no_self = labels.masked_fill(mask_self, 0) # 排除自己跟自己的配對
+        
+        # 分母 (All Pairs except self): 所有其他的樣本
+        logits = similarity_matrix / self.contrastive_temperature
+        # 從 logits 中減去最大值以提高數值穩定性 (沿著每個 anchor 的比較維度)
+        logits = logits - torch.max(logits, dim=1, keepdim=True)[0].detach()
+
+        # 計算 log_prob
+        # log_prob_{i,j} = logits_{i,j} - log(sum_{k!=i}(exp(logits_{i,k})))
+        exp_logits = torch.exp(logits)
+        # 排除自身對自身的 exp_logits，避免其計入分母的 sum
+        log_prob_denominator = torch.log((exp_logits.masked_fill(mask_self, 0)).sum(1, keepdim=True) + 1e-9) # 加上 epsilon 避免 log(0)
+        log_prob = logits - log_prob_denominator
+        
+        # NT-Xent 損失：只針對正樣本對計算 -log_prob，然後取平均
+        # labels_no_self 標記了所有的正樣本對
+        # mean_log_prob_pos = (labels_no_self * log_prob).sum() / (labels_no_self.sum() + 1e-9) # 全局平均
+        
+        # 每個 anchor 的正樣本損失
+        # (labels_no_self * log_prob).sum(1) 會得到每個 anchor 所有正樣本的 log_prob 之和
+        # labels_no_self.sum(1) 是每個 anchor 的正樣本數量
+        # 我們只對那些確實有正樣本的 anchor 計算損失
+        
+        num_positive_pairs_per_anchor = labels_no_self.sum(1)
+        has_positive_pairs = num_positive_pairs_per_anchor > 0
+        
+        if not has_positive_pairs.any(): # 如果這個 mini-batch 中沒有任何 anchor 找到了正樣本
+            return torch.tensor(0.0, device=self.device)
+
+        # 計算每個有正樣本的 anchor 的平均 log_prob
+        mean_log_prob_pos_per_anchor = (labels_no_self * log_prob).sum(1)[has_positive_pairs] / num_positive_pairs_per_anchor[has_positive_pairs]
+        
+        loss = -mean_log_prob_pos_per_anchor.mean() # 對所有有效的 anchor 的損失取平均
+        
+        return loss
+    # ====================  修改結束  ====================
+
+    def cal_shaped_info_loss(self, shaped_info_batch, pred_shaped_info):
+        loss = - (shaped_info_batch * pred_shaped_info.log()).sum(dim=-1)
+        return loss.mean()
 
     def ppo_update(self, sample, turn_on=True):
-        # 從 sample 中解包數據
-        # 這裡的 sample 應該由修改後的 SharedReplayBuffer 的 generator 提供，
-        # 它需要包含用於 CL 的額外數據，例如：
-        # - partner_oa_history_anchor, partner_rnn_states_anchor, masks_anchor (錨點夥伴軌跡)
-        # - partner_oa_history_positive, partner_rnn_states_positive, masks_positive (正樣本夥伴軌跡)
-        # - partner_oa_history_negative, partner_rnn_states_negative, masks_negative (負樣本夥伴軌跡，可能有多個)
-        # 為了簡化，我們這裡假設 sample 已經包含了這些，並且形狀是正確的。
-        # 實際的數據準備會比較複雜。
-
-        # 為了演示，我們假設 sample 的解包如下：
-        if self.share_policy: #
+        if self.share_policy:
             share_obs_batch, obs_batch, rnn_states_batch, rnn_states_critic_batch, actions_batch, \
             value_preds_batch, return_batch, masks_batch, active_masks_batch, old_action_log_probs_batch, \
-            adv_targ, available_actions_batch, shaped_info_batch, other_policy_id_batch, \
-            partner_oa_history_anchor, partner_rnn_states_anchor, masks_anchor, \
-            partner_oa_history_positive, partner_rnn_states_positive, masks_positive, \
-            partner_oa_history_negative, partner_rnn_states_negative, masks_negative = sample
+            adv_targ, available_actions_batch, shaped_info_batch, other_policy_id_batch = sample
         else:
-            # 分離策略時的 sample 結構，也需要包含 CL 數據
             share_obs_batch, obs_batch, rnn_states_batch, rnn_states_critic_batch, actions_batch, \
             value_preds_batch, return_batch, masks_batch, active_masks_batch, old_action_log_probs_batch, \
-            adv_targ, available_actions_batch, \
-            partner_oa_history_anchor, partner_rnn_states_anchor, masks_anchor, \
-            partner_oa_history_positive, partner_rnn_states_positive, masks_positive, \
-            partner_oa_history_negative, partner_rnn_states_negative, masks_negative = sample
-            shaped_info_batch = other_policy_id_batch = None #
+            adv_targ, available_actions_batch = sample
+            shaped_info_batch = other_policy_id_batch = None
 
 
-        # --- 1. 計算標準的 PPO Actor 和 Critic 損失 ---
-        # 將 CL 相關數據從常規 PPO 更新所需的數據中分離出來
-        # 這裡需要準備好傳遞給 R_MAPPOPolicy_CL.evaluate_actions 的夥伴表徵相關數據
-        # 這一步是最複雜的，因為原始的 sample 格式並沒有直接包含夥伴軌跡的歷史，
-        # 而是需要從 buffer 中針對性地提取或在 buffer 生成樣本時就準備好。
-        # 為了簡化，我們假設 ppo_update 在調用時，R_MAPPOPolicy_CL 已經有辦法
-        # 獲取當前批次中每個樣本對應的 partner_oa_history, partner_rnn_states_encoder, masks_partner_encoder
-        # 這可能意味著 R_MAPPOPolicy_CL.evaluate_actions 的參數需要調整，
-        # 或者 R_MAPPO_CL.ppo_update 需要先從 sample 中提取這些數據，
-        # 然後傳遞給 R_MAPPOPolicy_CL.evaluate_actions。
+        old_action_log_probs_batch = check(old_action_log_probs_batch).to(**self.tpdv)
+        adv_targ = check(adv_targ).to(**self.tpdv)
+        value_preds_batch = check(value_preds_batch).to(**self.tpdv)
+        return_batch = check(return_batch).to(**self.tpdv)
+        active_masks_batch = check(active_masks_batch).to(**self.tpdv)
+        if self._predict_other_shaped_info and shaped_info_batch is not None:
+            shaped_info_batch = check(shaped_info_batch).to(**self.tpdv)
+        # if self._use_task_v_out and other_policy_id_batch is not None:
+        #     other_policy_id_batch = check(other_policy_id_batch).to(**self.tpdv)
 
-        # 假設 R_MAPPOPolicy_CL.evaluate_actions 需要以下額外參數：
-        # partner_oa_history_for_actor_critic, 
-        # partner_rnn_states_for_actor_critic, 
-        # masks_for_actor_critic
-        # 這些是與 obs_batch 等主數據對齊的、用於生成 actor/critic 輸入的夥伴表徵的歷史數據。
-        # 注意：這與用於CL損失的 partner_oa_history_anchor/positive/negative 可能不同或有重疊。
-
-        # 為了簡化演示，我們假設用於 Actor/Critic 的夥伴表徵數據與錨點的CL數據相同
-        # 這在實際中可能需要更精細的處理
-        partner_oa_history_for_ac = partner_oa_history_anchor
-        partner_rnn_states_for_ac = partner_rnn_states_anchor
-        masks_for_ac = masks_anchor
+        # ==================== 修改開始 ====================
+        # 無論 _use_task_v_out 是否為 True，只要 _use_contrastive_loss 為 True，
+        # other_policy_id_batch 就需要被轉換成 tensor 並移到正確的 device。
+        if other_policy_id_batch is not None:
+            if self._use_task_v_out or self._use_contrastive_loss:
+                # 如果 other_policy_id_batch 還不是 Tensor，或者不在正確的 device 上，
+                # check().to() 會處理這些情況。
+                # check() 函數通常能將 numpy 陣列轉換為 tensor。
+                other_policy_id_batch = check(other_policy_id_batch).to(**self.tpdv)
+        # ==================== 修改結束 ====================
         
-        # 轉換數據到 Torch Tensor 並移到 device
-        old_action_log_probs_batch = check(old_action_log_probs_batch).to(**self.tpdv) #
-        adv_targ = check(adv_targ).to(**self.tpdv) #
-        value_preds_batch = check(value_preds_batch).to(**self.tpdv) #
-        return_batch = check(return_batch).to(**self.tpdv) #
-        active_masks_batch = check(active_masks_batch).to(**self.tpdv) #
-        if self._predict_other_shaped_info and shaped_info_batch is not None: #
-            shaped_info_batch = check(shaped_info_batch).to(**self.tpdv) #
-        if self._use_task_v_out and other_policy_id_batch is not None: #
-            other_policy_id_batch = check(other_policy_id_batch).to(**self.tpdv) #
+        # Reshape to do in a single forward pass for all steps
+        # ====================  修改開始：接收新的返回值  ====================
+        values, action_log_probs, dist_entropy, policy_values, pred_shaped_info, projections = \
+            self.policy.evaluate_actions(share_obs_batch,
+                                         obs_batch, 
+                                         rnn_states_batch, 
+                                         rnn_states_critic_batch, 
+                                         actions_batch, 
+                                         masks_batch, 
+                                         available_actions_batch,
+                                         active_masks_batch,
+                                         task_id=other_policy_id_batch if self._use_task_v_out else None) # [cite: 1]
+        # ====================  修改結束  ====================
 
-        # 調用 R_MAPPOPolicy_CL 的 evaluate_actions，它現在需要夥伴表徵的輸入數據
-        values, action_log_probs, dist_entropy, policy_values, pred_shaped_info = self.policy.evaluate_actions(
-            share_obs_batch,
-            obs_batch, 
-            rnn_states_batch, 
-            rnn_states_critic_batch, 
-            actions_batch, 
-            masks_batch, 
-            partner_oa_history_for_ac, # 新增
-            partner_rnn_states_for_ac, # 新增
-            masks_for_ac,              # 新增
-            available_actions_batch,
-            active_masks_batch,
-            task_id=other_policy_id_batch if self._use_task_v_out else None #
-        )
+        # actor update
+        ratio = torch.exp(action_log_probs - old_action_log_probs_batch)
 
-        # Actor update (PPO loss) - 與父類 R_MAPPO 相同
-        ratio = torch.exp(action_log_probs - old_action_log_probs_batch) #
-        surr1 = ratio * adv_targ #
-        surr2 = torch.clamp(ratio, 1.0 - self.clip_param, 1.0 + self.clip_param) * adv_targ #
+        surr1 = ratio * adv_targ
+        surr2 = torch.clamp(ratio, 1.0 - self.clip_param, 1.0 + self.clip_param) * adv_targ
 
-        if self._use_policy_active_masks: #
-            policy_action_loss = (-torch.sum(torch.min(surr1, surr2), dim=-1, keepdim=True) * active_masks_batch).sum() / active_masks_batch.sum() #
+        if self._use_policy_active_masks:
+            policy_action_loss = (-torch.sum(torch.min(surr1, surr2), dim=-1, keepdim=True) * active_masks_batch).sum() / active_masks_batch.sum()
         else:
-            policy_action_loss = -torch.sum(torch.min(surr1, surr2), dim=-1, keepdim=True).mean() #
+            policy_action_loss = -torch.sum(torch.min(surr1, surr2), dim=-1, keepdim=True).mean()
 
-        if self._use_policy_vhead: #
-            # policy_values 是從 R_Actor_CL 的價值頭輸出的
-            policy_value_loss = self.cal_value_loss(self.policy_value_normalizer, policy_values, value_preds_batch, return_batch, active_masks_batch) #       
-            actor_ppo_loss = policy_action_loss + policy_value_loss * self.policy_value_loss_coef #
+        if self._use_policy_vhead:
+            policy_value_loss = self.cal_value_loss(self.policy_value_normalizer, policy_values, value_preds_batch, return_batch, active_masks_batch)       
+            policy_loss = policy_action_loss + policy_value_loss * self.policy_value_loss_coef
         else:
-            actor_ppo_loss = policy_action_loss #
+            policy_loss = policy_action_loss
 
-        actor_entropy_loss = dist_entropy * self.entropy_coef #
-        
-        actor_total_loss = actor_ppo_loss - actor_entropy_loss
+        self.policy.actor_optimizer.zero_grad()
 
-        if self._predict_other_shaped_info and shaped_info_batch is not None: #
-            shaped_info_loss = self.cal_shaped_info_loss(shaped_info_batch, pred_shaped_info) #
-            actor_total_loss += shaped_info_loss * self.shaped_info_coef #
-        else:
-            shaped_info_loss = torch.tensor(0.) #
-        
-        # Critic update (PPO loss) - 與父類 R_MAPPO 相同
-        critic_loss = self.cal_value_loss(self.value_normalizer, values, value_preds_batch, return_batch, active_masks_batch) #
-        critic_total_loss = critic_loss * self.value_loss_coef #
-
-
-        # --- 2. 計算對比學習損失 (CL Loss) ---
-        cl_total_loss = torch.tensor(0.0, device=self.device)
-        if turn_on and self.cl_loss_coef > 0: # 只有在 turn_on 且係數大於0時才計算
-            # a. 獲取錨點、正樣本、負樣本的對比嵌入
-            #   注意：這裡的 masks 應該是針對夥伴編碼器 RNN 的
-            #   partner_oa_history_*, partner_rnn_states_*, masks_* 都需要是 Torch Tensor
+        # ====================  修改開始：加入對比損失到總損失  ====================
+        contrastive_loss = torch.tensor(0., device=self.device) # 初始化
+        if turn_on: # [cite: 1]
+            loss = policy_loss - dist_entropy * self.entropy_coef # [cite: 1]
             
-            anchor_embeddings = self.policy.get_contrastive_embeddings(
-                partner_oa_history_anchor, partner_rnn_states_anchor, masks_anchor
-            )
-            positive_embeddings = self.policy.get_contrastive_embeddings(
-                partner_oa_history_positive, partner_rnn_states_positive, masks_positive
-            )
-            # 假設 negative_embeddings 是一個列表或一個拼接的張量
-            # (num_neg_samples_per_anchor, batch_size, projection_dim)
-            # 或者 (batch_size, num_neg_samples, projection_dim)
-            # 這裡需要根據 SharedReplayBuffer 如何提供負樣本來調整
-            # 為簡單起見，假設 negative_embeddings 已經是 (batch_size, num_neg_samples, projection_dim)
+            if self._predict_other_shaped_info and shaped_info_batch is not None: # [cite: 1]
+                shaped_info_loss = self.cal_shaped_info_loss(shaped_info_batch, pred_shaped_info) # [cite: 1]
+                shaped_info_error = abs(shaped_info_batch - pred_shaped_info) # [cite: 1]
+                shaped_info_error = shaped_info_error.mean(dim=list(range(len(shaped_info_error.shape)-1))).cpu().detach() # [cite: 1]
+                avg_pred_shaped_info = pred_shaped_info.mean(dim=list(range(len(pred_shaped_info.shape)-1))).cpu().detach() # [cite: 1]
+                loss += shaped_info_loss * self.shaped_info_coef # [cite: 1]
+            else: # [cite: 1]
+                shaped_info_loss = torch.tensor(0.) # [cite: 1]
+                avg_pred_shaped_info = shaped_info_error = torch.tensor([0.]) # [cite: 1]
+
+            # 計算並加入對比損失
+            if self._use_contrastive_loss and projections is not None:
+                # 確保 other_policy_id_batch 也被傳遞和檢查了
+                if other_policy_id_batch is None:
+                    print("Warning: other_policy_id_batch is None, skipping contrastive loss.")
+                else:
+                    # 注意：cal_contrastive_loss 內部會處理 active_masks_batch
+                    contrastive_loss = self.cal_contrastive_loss(projections, other_policy_id_batch, active_masks_batch)
+                    loss += contrastive_loss * self.contrastive_loss_coef
             
-            # 假設 partner_oa_history_negative 是一個 (batch_size, num_neg_samples, seq_len, dim) 的張量
-            # 或者是一個列表，每個元素是 (batch_size, seq_len, dim)
-            # 我們需要遍歷或批處理負樣本
-            
-            negative_embeddings_list = []
-            if isinstance(partner_oa_history_negative, list): # 如果負樣本軌跡是列表
-                for i in range(len(partner_oa_history_negative)):
-                    neg_emb = self.policy.get_contrastive_embeddings(
-                        partner_oa_history_negative[i], 
-                        partner_rnn_states_negative[i] if partner_rnn_states_negative is not None else None, # RNN 狀態也可能是列表
-                        masks_negative[i]
-                    )
-                    negative_embeddings_list.append(neg_emb.unsqueeze(1)) # (batch_size, 1, projection_dim)
-            else: # 如果負樣本軌跡是一個批次 (例如 (batch_size * num_neg_samples, seq_len, dim))
-                  # 這需要 SharedReplayBuffer generator 做很多工作
-                  # 一個簡化的方式是，假設我們每個 anchor 只有一個 negative sample，且已對齊
-                  # 或者負樣本軌跡是 (batch_size, num_neg_samples, seq_len, dim)
-                  # 這裡的實現細節取決於數據如何從buffer中獲取和組織
-                  # 為了範例，我們假設 partner_oa_history_negative 是 (batch_size, seq_len, dim) 對應一個負樣本
-                  # 且 buffer 的 generator 已經為每個 anchor 提供了一組負樣本的數據
-                  # 最簡單的情況：每個 anchor 對應一個 positive 和 K 個 negative
-                  # negative_embeddings 的形狀應該是 (batch_size, K, projection_dim)
-                pass # 這裡需要根據您的負採樣策略填充 negative_embeddings_list 或直接得到 negative_embeddings
+            loss.backward() # [cite: 1]
+        else: # [cite: 1] # turn_on is False
+            shaped_info_loss = torch.tensor(0.) # [cite: 1]
+            # contrastive_loss 已經在上面初始化為0
+            avg_pred_shaped_info = shaped_info_error = torch.tensor([0.]) # [cite: 1]
+        # ====================  修改結束  ====================
 
-            # 這裡是一個簡化的 InfoNCE 實現，假設 positive_embeddings 是 (batch, dim)
-            # negative_embeddings 是 (batch, num_negatives, dim)
-            # anchor_embeddings 是 (batch, dim)
-
-            # 讓我們假設 buffer 的 generator 已經為我們準備好了：
-            # anchor_embeddings (B, D)
-            # positive_embeddings (B, D)
-            # negative_embeddings (B, K, D) K是負樣本數量
-            # -----------------------------------------------
-            # 這一步是核心的CL數據準備，非常依賴 SharedReplayBuffer 的修改
-            # 暫時我們跳過這部分數據準備的細節，假設已經得到了正確形狀的嵌入
-            # 並且 negative_embeddings 已經是一個 (batch_size, num_neg_samples, projection_dim) 的張量
-            # -----------------------------------------------
-
-            # 假設我們現在有了:
-            # anchor_embed: (B, embed_dim)
-            # positive_embed: (B, embed_dim)
-            # negative_embeds: (B, K, embed_dim) K 是負樣本數量
-
-            # 計算 InfoNCE loss
-            # l_pos = torch.einsum('nc,nc->n', [anchor_embed, positive_embed]).unsqueeze(-1) # (B, 1)
-            # l_neg = torch.einsum('nc,nkc->nk', [anchor_embed, negative_embeds]) # (B, K)
-            
-            # logits = torch.cat([l_pos, l_neg], dim=1) # (B, 1+K)
-            # logits /= self.cl_temperature
-            # labels = torch.zeros(logits.shape[0], dtype=torch.long, device=self.device) # 正樣本在索引0
-            # cl_loss_instance = F.cross_entropy(logits, labels)
-            # cl_total_loss = cl_loss_instance
-
-            # 為了運行，我們先假設 CL loss 為0，因為數據準備很複雜
-            # 在實際實現中，您需要從 sample 中獲取 anchor/positive/negative 的夥伴軌跡數據，
-            # 然後調用 self.policy.get_contrastive_embeddings 分別計算它們的嵌入，
-            # 最後根據這些嵌入計算 InfoNCE loss。
-            if anchor_embeddings is not None and positive_embeddings is not None and len(negative_embeddings_list) > 0:
-                # 假設 negative_embeddings_list 包含 K 個 (B, 1, D) 的張量
-                # 我們需要將它們堆疊成 (B, K, D)
-                negative_embeddings_cat = torch.cat(negative_embeddings_list, dim=1) # (B, K, D)
-
-                l_pos = torch.bmm(anchor_embeddings.unsqueeze(1), positive_embeddings.unsqueeze(2)).squeeze(-1) # (B,1)
-                # anchor: (B, D) -> (B, 1, D)
-                # negative: (B, K, D) -> (B, D, K)
-                l_neg = torch.bmm(anchor_embeddings.unsqueeze(1), negative_embeddings_cat.transpose(1,2)) # (B, 1, K)
-                l_neg = l_neg.squeeze(1) # (B, K)
-
-                logits = torch.cat([l_pos, l_neg], dim=1) # (B, 1+K)
-                logits /= self.cl_temperature
-                labels = torch.zeros(logits.shape[0], dtype=torch.long, device=self.device)
-                
-                # 如果 active_masks_batch 適用於 CL loss (例如，某些樣本可能不參與CL)
-                # F.cross_entropy 默認是 mean reduction
-                # 如果要用 active_masks，可能需要 elementwise_loss = F.cross_entropy(logits, labels, reduction='none')
-                # cl_total_loss = (elementwise_loss * active_masks_cl.squeeze(-1)).sum() / active_masks_cl.sum()
-                # 這裡假設所有樣本都參與CL
-                cl_total_loss = F.cross_entropy(logits, labels)
-
-
-        # --- 3. 合併所有損失並進行優化 ---
-        # Actor 參數更新
-        self.policy.actor_optimizer.zero_grad() #
-        if turn_on: #
-            # 注意：如果 CL 模塊（夥伴編碼器、投影頭）的參數與 Actor 共享，
-            # 那麼 actor_total_loss 應該包含 self.cl_loss_coef * cl_total_loss
-            # 但我們之前假設 CL 模塊有獨立的優化器 self.policy.cl_optimizer
-            actor_final_loss = actor_total_loss
-            actor_final_loss.backward() #
-        
-        if self._use_max_grad_norm: #
-            actor_grad_norm = nn.utils.clip_grad_norm_(self.policy.actor.parameters(), self.max_grad_norm) #
+        if self._use_max_grad_norm:
+            actor_grad_norm = nn.utils.clip_grad_norm_(self.policy.actor.parameters(), self.max_grad_norm)
         else:
-            actor_grad_norm = get_gard_norm(self.policy.actor.parameters()) #
-        self.policy.actor_optimizer.step() #
+            actor_grad_norm = get_gard_norm(self.policy.actor.parameters())
 
-        # Critic 參數更新
-        self.policy.critic_optimizer.zero_grad() #
-        critic_total_loss.backward() #
-        if self._use_max_grad_norm: #
-            critic_grad_norm = nn.utils.clip_grad_norm_(self.policy.critic.parameters(), self.max_grad_norm) #
+        self.policy.actor_optimizer.step()
+
+        # critic update
+        value_loss = self.cal_value_loss(self.value_normalizer, values, value_preds_batch, return_batch, active_masks_batch)
+
+        self.policy.critic_optimizer.zero_grad()
+
+        (value_loss * self.value_loss_coef).backward()
+
+        if self._use_max_grad_norm:
+            critic_grad_norm = nn.utils.clip_grad_norm_(self.policy.critic.parameters(), self.max_grad_norm)
         else:
-            critic_grad_norm = get_gard_norm(self.policy.critic.parameters()) #
-        self.policy.critic_optimizer.step() #
+            critic_grad_norm = get_gard_norm(self.policy.critic.parameters())
 
-        # CL 相關網路參數更新 (如果它們是獨立的)
-        if turn_on and self.cl_loss_coef > 0 and hasattr(self.policy, 'cl_optimizer'):
-            self.policy.cl_optimizer.zero_grad()
-            # CL loss 只應該更新 PartnerEncoder 和 ProjectionHead
-            # 如果它們與 Actor/Critic 共享底層 (例如 base network)，則需要小心梯度流
-            # 假設它們是完全獨立的，或者其共享部分不應被 CL loss 直接更新（或者其梯度已經通過 actor_final_loss 計算）
-            # 最清晰的做法是，如果 PartnerEncoder/ProjectionHead 是獨立的，
-            # 則 cl_total_loss 只通過它們反向傳播。
-            (cl_total_loss * self.cl_loss_coef).backward()
-            if self._use_max_grad_norm and hasattr(self.policy.partner_encoder, 'parameters'): # 假設梯度裁剪也適用於它們
-                 nn.utils.clip_grad_norm_(self.policy.partner_encoder.parameters(), self.max_grad_norm)
-                 nn.utils.clip_grad_norm_(self.policy.projection_head.parameters(), self.max_grad_norm)
-            self.policy.cl_optimizer.step()
+        self.policy.critic_optimizer.step()
 
+        # ====================  修改開始：返回新的損失項  ====================
+        return value_loss, critic_grad_norm, policy_loss, shaped_info_loss, dist_entropy, actor_grad_norm, ratio, shaped_info_error, avg_pred_shaped_info, contrastive_loss
+        # ====================  修改結束  ====================
 
-        # 返回訓練信息，與父類 R_MAPPO 保持一致，可以額外添加 cl_loss
-        # 父類 R_MAPPO.ppo_update 返回:
-        # value_loss, critic_grad_norm, policy_loss, shaped_info_loss, dist_entropy, actor_grad_norm, ratio, shaped_info_error, avg_pred_shaped_info
-        #
-        # shaped_info_error 和 avg_pred_shaped_info 是從 R_Actor.evaluate_actions 返回的 pred_shaped_info 計算的
-        if self._predict_other_shaped_info and shaped_info_batch is not None and pred_shaped_info is not None: #
-            shaped_info_error = abs(shaped_info_batch - pred_shaped_info) #
-            shaped_info_error = shaped_info_error.mean(dim=list(range(len(shaped_info_error.shape)-1))).cpu().detach() #
-            avg_pred_shaped_info = pred_shaped_info.mean(dim=list(range(len(pred_shaped_info.shape)-1))).cpu().detach() #
+    def update_actor(self):
+        if self._use_max_grad_norm:
+            actor_grad_norm = nn.utils.clip_grad_norm_(self.policy.actor.parameters(), self.max_grad_norm)
         else:
-            avg_pred_shaped_info = shaped_info_error = torch.tensor([0.]) #
-            
-        # 我們需要返回 critic_loss (父類中的 value_loss), policy_loss (父類中的 actor_ppo_loss)
-        # 和 dist_entropy (父類中的 actor_entropy_loss)
-        return critic_loss, critic_grad_norm, actor_ppo_loss, shaped_info_loss, dist_entropy, actor_grad_norm, ratio, shaped_info_error, avg_pred_shaped_info, cl_total_loss
+            actor_grad_norm = get_gard_norm(self.policy.actor.parameters())
 
+        self.policy.actor_optimizer.step()
+
+    def compute_advantages(self, buffer):
+        if self._use_popart or self._use_valuenorm:
+            advantages = buffer.returns[:-1] - self.value_normalizer.denormalize(buffer.value_preds[:-1])
+        else:
+            advantages = buffer.returns[:-1] - buffer.value_preds[:-1]
+        return advantages
 
     def train(self, buffer, turn_on=True):
-        # 與父類 R_MAPPO.train() 的結構基本一致，只是 ppo_update 返回的值多了 cl_total_loss
-        # 父類 R_MAPPO.train()
-        if self._use_popart or self._use_valuenorm: #
-            advantages = buffer.returns[:-1] - self.value_normalizer.denormalize(buffer.value_preds[:-1]) #
+        if self._use_popart or self._use_valuenorm:
+            advantages = buffer.returns[:-1] - self.value_normalizer.denormalize(buffer.value_preds[:-1])
         else:
-            advantages = buffer.returns[:-1] - buffer.value_preds[:-1] #
-        
-        # Advantage normalization (與父類 R_MAPPO 相同)
-        advantages_copy = advantages.copy() #
-        advantages_copy[buffer.active_masks[:-1] == 0.0] = np.nan #
-        if self._policy_group_normalization and hasattr(buffer, 'other_policy_type'): #
-            other_policy_type = buffer.other_policy_type[:-1] #
-            for policy_type_val in range(5): # 假設有5種policy type
-                mask = (other_policy_type == policy_type_val).astype(np.int32) #
-                if mask.sum() == 0: #
+            advantages = buffer.returns[:-1] - buffer.value_preds[:-1]
+        advantages_copy = advantages.copy()
+        advantages_copy[buffer.active_masks[:-1] == 0.0] = np.nan
+        if self._policy_group_normalization:
+            other_policy_type = buffer.other_policy_type[:-1]
+            for policy_type in range(5):
+                mask = (other_policy_type == policy_type).astype(np.int32)
+                if mask.sum() == 0:
                     continue
-                mean_advantages = np.nanmean(advantages_copy[mask]) #
-                std_advantages = np.nanstd(advantages_copy[mask]) # 使用 nanstd 以避免影響
-                advantages[mask] = (advantages[mask] - mean_advantages) / (std_advantages + 1e-5) #
+                mean_advantages = np.nanmean(advantages_copy[mask])
+                std_advantages = np.nanmean(advantages_copy[mask])
+                advantages[mask] = (advantages[mask] - mean_advantages) / (std_advantages + 1e-5)
+                # print(f"policy_type={policy_type}, mean_adv={mean_advantages}, std_adv={std_advantages}, mask={mask.sum()}")
         else:
-            mean_advantages = np.nanmean(advantages_copy) #
-            std_advantages = np.nanstd(advantages_copy) #
-            advantages = (advantages - mean_advantages) / (std_advantages + 1e-5) #
+            mean_advantages = np.nanmean(advantages_copy)
+            std_advantages = np.nanstd(advantages_copy)
+            advantages = (advantages - mean_advantages) / (std_advantages + 1e-5)
 
 
-        train_info = defaultdict(float) #
-        # 初始化父類 R_MAPPO.train() 中記錄的指標
-        train_info['value_loss'] = 0 #
-        train_info['policy_loss'] = 0 #
-        train_info['dist_entropy'] = 0 #
-        train_info['actor_grad_norm'] = 0 #
-        train_info['critic_grad_norm'] = 0 #
-        train_info['ratio'] = 0 #
-        train_info['shaped_info_loss'] = 0 # 添加在父類中存在的 shaped_info_loss 初始化
-        if self._predict_other_shaped_info : # 初始化 shaped_info_error_class* 和 pred_shaped_info_class*
-            dummy_pred_shaped_info = torch.rand(1,12) # 假設有12個類別
-            shaped_info_error_template, avg_pred_shaped_info_template = abs(torch.rand(1,12) - dummy_pred_shaped_info), dummy_pred_shaped_info
-            for c in range(len(shaped_info_error_template[0])):
-                    train_info[f"shaped_info_error_class{c}"] = 0
-                    train_info[f"pred_shaped_info_class{c}"] = 0
+        train_info = defaultdict(float)
 
+        train_info['value_loss'] = 0
+        train_info['policy_loss'] = 0
+        train_info['dist_entropy'] = 0
+        train_info['actor_grad_norm'] = 0
+        train_info['critic_grad_norm'] = 0
+        train_info['ratio'] = 0
+        # ====================  修改開始：為新損失項初始化  ====================
+        if self._use_contrastive_loss:
+            train_info['contrastive_loss'] = 0
+        # ====================  修改結束  ====================
 
-        # 新增 CL loss 的記錄
-        train_info['cl_loss'] = 0
-
-        for _ in range(self.ppo_epoch): #
-            if self._use_recurrent_policy: #
-                # data_generator 需要能夠 yield CL 相關的數據
-                data_generator = buffer.recurrent_generator_cl(advantages, self.num_mini_batch, self.data_chunk_length)
-            elif self._use_naive_recurrent: #
-                data_generator = buffer.naive_recurrent_generator_cl(advantages, self.num_mini_batch)
+        for _ in range(self.ppo_epoch):
+            if self._use_recurrent_policy:
+                data_generator = buffer.recurrent_generator(advantages, self.num_mini_batch, self.data_chunk_length)
+            elif self._use_naive_recurrent:
+                data_generator = buffer.naive_recurrent_generator(advantages, self.num_mini_batch)
             else:
-                data_generator = buffer.feed_forward_generator_cl(advantages, self.num_mini_batch)
+                data_generator = buffer.feed_forward_generator(advantages, self.num_mini_batch)
 
             for sample in data_generator:
-                # ppo_update 現在返回額外的 cl_loss_item
-                value_loss, critic_grad_norm, policy_loss, shaped_info_loss_item, dist_entropy, \
-                actor_grad_norm, ratio, shaped_info_error, avg_pred_shaped_info, cl_loss_item \
+
+                # ====================  修改開始：接收新的損失項  ====================
+                value_loss, critic_grad_norm, policy_loss, shaped_info_loss, dist_entropy, actor_grad_norm, ratio, shaped_info_error, avg_pred_shaped_info, contrastive_loss \
                     = self.ppo_update(sample, turn_on)
+                # ====================  修改結束  ====================
 
-                train_info['value_loss'] += value_loss.item() #
-                train_info['policy_loss'] += policy_loss.item() #
-                train_info['dist_entropy'] += dist_entropy.item() #
-                train_info['shaped_info_loss'] += shaped_info_loss_item.item() #
+                train_info['value_loss'] += value_loss.item()
+                train_info['policy_loss'] += policy_loss.item()
+                train_info['dist_entropy'] += dist_entropy.item()
+                train_info['shaped_info_loss'] += shaped_info_loss.item()
                 
-                if self._predict_other_shaped_info: #
-                    for c in range(len(shaped_info_error)): #
-                        train_info[f"shaped_info_error_class{c}"] += shaped_info_error[c].item() if torch.is_tensor(shaped_info_error[c]) else shaped_info_error[c] #
-                        train_info[f"pred_shaped_info_class{c}"] += avg_pred_shaped_info[c].item() if torch.is_tensor(avg_pred_shaped_info[c]) else avg_pred_shaped_info[c] #
+                # ====================  修改開始：記錄新的損失項  ====================
+                if self._use_contrastive_loss:
+                    train_info['contrastive_loss'] += contrastive_loss.item()
+                # ====================  修改結束  ====================
+
+                for c in range(len(shaped_info_error)):
+                    train_info[f"shaped_info_error_class{c}"] += shaped_info_error[c]
+                    train_info[f"pred_shaped_info_class{c}"] += avg_pred_shaped_info[c]
                 
-                # 父類的 get_gard_norm 返回的是 Python float，所以不需要 .item()
-                # actor_grad_norm 和 critic_grad_norm 在父類中直接累加
-                if int(torch.__version__.split('.')[1]) < 5 and torch.__version__[0] == '1': # 兼容舊版torch，如1.4
-                     train_info['actor_grad_norm'] += actor_grad_norm #
-                     train_info['critic_grad_norm'] += critic_grad_norm #
-                else: # 適用於 torch >= 1.5
-                     train_info['actor_grad_norm'] += actor_grad_norm.item() if torch.is_tensor(actor_grad_norm) else actor_grad_norm #
-                     train_info['critic_grad_norm'] += critic_grad_norm.item() if torch.is_tensor(critic_grad_norm) else critic_grad_norm #
+                if int(torch.__version__[2]) < 5:
+                    train_info['actor_grad_norm'] += actor_grad_norm
+                    train_info['critic_grad_norm'] += critic_grad_norm
+                else:
+                    train_info['actor_grad_norm'] += actor_grad_norm.item()
+                    train_info['critic_grad_norm'] += critic_grad_norm.item()
 
+                train_info['ratio'] += ratio.mean().item()
 
-                train_info['ratio'] += ratio.mean().item() #
-                train_info['cl_loss'] += cl_loss_item.item() if torch.is_tensor(cl_loss_item) else cl_loss_item
+        num_updates = self.ppo_epoch * self.num_mini_batch
 
-
-        num_updates = self.ppo_epoch * self.num_mini_batch #
-
-        for k in train_info.keys(): #
+        for k in train_info.keys():
             train_info[k] /= num_updates
  
         return train_info
 
-    # prep_training, prep_rollout, to, compute_advantages 可以直接繼承父類 R_MAPPO 的方法
-    # compute_advantages 在父類中已有實現
+    def prep_training(self):
+        self.policy.actor.train()
+        self.policy.critic.train()
+
+    def prep_rollout(self):
+        self.policy.actor.eval()
+        self.policy.critic.eval()
+    
+    def to(self, device):
+        self.policy.to(device)

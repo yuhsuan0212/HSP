@@ -104,6 +104,13 @@ def parse_args(args, parser):
 
     parser.add_argument("--use_detailed_rew_shaping", default=False, action="store_true")
 
+    # CL arguments
+    parser.add_argument("--use_contrastive_loss", default=False, action="store_true")
+    parser.add_argument("--contrastive_loss_coef", type=float, default=0.1)
+    parser.add_argument("--contrastive_temperature", type=float, default=0.1)
+    parser.add_argument("--projection_head_hidden_dim", type=int, default=128)
+
+    
     all_args = parser.parse_known_args(args)[0]
 
     return all_args
@@ -205,7 +212,11 @@ def main(args):
                                                     policy_group_normalization=all_args.policy_group_normalization,
                                                     num_v_out=all_args.num_v_out,
                                                     use_task_v_out=all_args.use_task_v_out,
-                                                    use_policy_vhead=all_args.use_policy_vhead), 
+                                                    use_policy_vhead=all_args.use_policy_vhead,
+                                                    use_contrastive_loss=all_args.use_contrastive_loss,
+                                                    contrastive_loss_coef=all_args.contrastive_loss_coef,
+                                                    contrastive_temperature=all_args.contrastive_temperature,
+                                                    projection_head_hidden_dim=all_args.projection_head_hidden_dim), 
                                                     *runner.policy_config[1:])
     for policy_name in population_config:
         if policy_name != agent_name:
