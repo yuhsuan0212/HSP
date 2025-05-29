@@ -5,7 +5,7 @@ env="Overcooked"
 # unident_s, random1, random3, distant_tomato, many_orders
 layout="many_orders"
 
-version="old"
+version="new"
 if [[ "${layout}" == "distant_tomato" || "${layout}" == "many_orders" ]]; then
     version="new"
 fi
@@ -25,6 +25,6 @@ CUDA_VISIBLE_DEVICES=0 python train/train_overcooked_adaptive.py --env_name ${en
 --ppo_epoch 15 --reward_shaping_horizon 100000000 \
 --n_rollout_threads 50 --train_env_batch 1 \
 --stage 2 --save_interval 20 --log_interval 10 \
---population_yaml_path ${path}/${layout}/hsp/s2/train.yml \
+--population_yaml_path ${path}/${layout}/hsp/s2/train_hsp.yml \
 --population_size 36 --adaptive_agent_name hsp_adaptive --use_agent_policy_id --overcooked_version ${version} \
---wandb_name "kuanglong" --user_name "kuanglong"  --use_contrastive_loss --contrastive_loss_coef 0.05 --contrastive_temperature 0.07 --projection_head_hidden_dim 128
+--wandb_name "ktchen-national-yang-ming-chiao-tung-university" --user_name "ktchen"  --use_contrastive_loss --contrastive_loss_coef 0.05 --contrastive_temperature 0.07 --projection_head_hidden_dim 128
