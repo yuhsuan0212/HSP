@@ -18,7 +18,6 @@ logs
 *.out
 *.log
 png
-*.pt
 biased_eval/*
 
 docker
