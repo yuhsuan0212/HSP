@@ -57,7 +57,7 @@ class R_Actor(nn.Module):
 
         # ====================  修改開始  ====================
         # 從 args 讀取是否使用對比損失的旗標
-        self._use_contrastive_loss = getattr(args, "use_contrastive_loss", False)
+        self._use_contrastive_loss = getattr(args, "use_contrastive_loss", True)
         # 如果啟用，則初始化一個投影頭
         if self._use_contrastive_loss:
             # 投影頭是一個簡單的 MLP。input_size 是 RNN 輸出的特徵維度。

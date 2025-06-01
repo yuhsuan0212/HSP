@@ -12,7 +12,7 @@ import torch.optim as optim
 from hsp.utils.util import get_gard_norm, huber_loss, mse_loss
 from hsp.utils.valuenorm import ValueNorm
 from hsp.algorithms.utils.util import check
-from .algorithm.rMAPPOPolicy import R_MAPPOPolicy
+from .algorithm.rMAPPOPolicy_cl import R_MAPPOPolicy
 
 class R_MAPPO():
     def __init__(self,

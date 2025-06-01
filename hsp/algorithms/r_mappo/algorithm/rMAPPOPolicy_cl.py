@@ -66,7 +66,7 @@ class R_MAPPOPolicy:
 
     def load_checkpoint(self, ckpt_path):
         if 'actor' in ckpt_path:
-            self.actor.load_state_dict(torch.load(ckpt_path["actor"], map_location=self.device))
+            self.actor.load_state_dict(torch.load(ckpt_path["actor"], map_location=self.device), strict=False)
         if 'critic' in ckpt_path:
             self.critic.load_state_dict(torch.load(ckpt_path["critic"], map_location=self.device))
     
